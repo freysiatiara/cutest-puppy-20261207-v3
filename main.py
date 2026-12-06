@@ -313,12 +313,54 @@ def encode_png(rgb):
     return png
 
 
+def verify_png(png):
+    # Re-walk the bytes we just encoded and confirm the container is
+    # well-formed before it ever reaches disk: correct magic, an IHDR
+    # whose geometry matches the render size, a valid CRC on every
+    # chunk, and an IDAT payload that inflates to exactly one filter
+    # byte per row plus three bytes per pixel. A failure here means the
+    # encoder produced garbage, not a different picture, so we refuse
+    # to write the file instead of shipping a corrupt entry.
+    assert png[:8] == b"\x89PNG\r\n\x1a\n", "bad PNG signature"
+    pos = 8
+    idat = bytearray()
+    while pos < len(png):
+        (n,) = struct.unpack(">I", png[pos:pos + 4])
+        tag = png[pos + 4:pos + 8]
+        body = png[pos + 8:pos + 8 + n]
+        stored = struct.unpack(">I", png[pos + 8 + n:pos + 12 + n])[0]
+        assert stored == (zlib.crc32(tag + body) & 0xFFFFFFFF), "bad chunk crc"
+        if tag == b"IHDR":
+            w, h, depth, ctype = struct.unpack(">IIBB", body[:10])
+            assert (w, h, depth, ctype) == (W, H, 8, 2), "bad IHDR geometry"
+        elif tag == b"IDAT":
+            idat += body
+        pos += 12 + n
+    raw = zlib.decompress(bytes(idat))
+    assert len(raw) == H * (1 + W * 3), "bad IDAT payload length"
+    return True
+
+
+def check_canvas(c):
+    # Confirm the draw pass actually ran before we spend time encoding:
+    # the buffer must hold exactly one RGB triple per supersampled
+    # pixel, the top-left corner must still carry the cream gradient
+    # colour painted first, and the canvas must not be blank. None of
+    # these touch a pixel; they only refuse to encode a broken render.
+    assert len(c.buf) == CW * CH * 3, "canvas buffer wrong size"
+    assert bytes(c.buf[0:3]) == bytes(CREAM_BG_TOP), "gradient top lost"
+    assert any(c.buf), "canvas is blank"
+    return True
+
+
 def main():
     out_path = os.environ.get("ENTRY_OUT", "/output/entry.png")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     c = Canvas()
     draw(c)
+    check_canvas(c)
     png = encode_png(downsample(c))
+    verify_png(png)
     with open(out_path, "wb") as f:
         f.write(png)
     os.chmod(out_path, 0o644)
